@@ -161,6 +161,9 @@ class TestSkillRouter(unittest.TestCase):
             "Can you explain why this module is slow and suggest architectural improvements?",
             "Does this work on macOS and Linux without extra dependencies?",
             "What changes do we need to make this safe to publish to npm?",
+            "My deployment plans are failing",
+            "Explain why my scores are low in this Python script",
+            "Upgrade this module to v2 and check plans",
         ]
         for prompt in generic_prompts:
             with self.subTest(prompt=prompt):
@@ -562,6 +565,78 @@ class TestSkillRouter(unittest.TestCase):
                 self.assertGreaterEqual(len(item["content"]), 4500)
             total_content_chars = sum(len(item["content"]) for item in res["inline"])
             self.assertLessEqual(total_content_chars, 12000)
+        finally:
+            tmp.cleanup()
+
+    def test_technical_identifier_desc_match_in_multidomain_prompt(self):
+        """Rare technical/compound identifiers in descriptions stay eligible in multi-domain prompts while v2 stays gated."""
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            base = Path(tmp.name).resolve()
+            arch = base / "skill_archive"
+            mgr = SkillVault(base_dir=str(base))
+            mgr.init()
+
+            specs = list(CORPUS_SPECS) + [
+                ("aws-compute-ops", "Cloud & DevOps", "Debug EC2 instances, network routing, and vpc_peering connections for v2 migrations.", "v1", None),
+            ]
+
+            manifest = []
+            for name, cat, desc, ver, _ in specs:
+                sdir = arch / "skills" / name
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {name}\nversion: {ver}\ndescription: {desc}\n---\n\n# {name}\n\n{desc}\n",
+                    encoding="utf-8",
+                )
+                manifest.append({
+                    "name": name,
+                    "category": cat,
+                    "original_path": f"skills/{name}",
+                    "archived_path": f"skill_archive/skills/{name}",
+                })
+            mgr.save_manifest(manifest)
+            idx = skill_router.build_search_index(
+                archive_dir=arch,
+                manifest=manifest,
+                base_dir=base,
+                resolve_path_fn=mgr.resolve_portable_path,
+            )
+
+            # Gate 1: solo rare technical identifier in desc stays surfaced (pointer tier >= 2.8)
+            res_gate1 = skill_router.route_prompt(
+                index_data=idx,
+                prompt="Fix EC2 timeout and run bigtable scan",
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual([i["name"] for i in res_gate1["inline"]], ["bigtable-basics"])
+            self.assertIn("aws-compute-ops", [p["name"] for p in res_gate1["pointers"]])
+
+            # Gate 2 & compound underscore identifier: both domains inline
+            for prompt in (
+                "Debug EC2 network and run bigtable scan",
+                "Check vpc_peering and run bigtable scan",
+            ):
+                with self.subTest(prompt=prompt):
+                    res = skill_router.route_prompt(
+                        index_data=idx,
+                        prompt=prompt,
+                        archive_dir=arch,
+                        base_dir=base,
+                    )
+                    inline_names = {i["name"] for i in res["inline"]}
+                    self.assertEqual(inline_names, {"aws-compute-ops", "bigtable-basics"})
+
+            res_v2 = skill_router.route_prompt(
+                index_data=idx,
+                prompt="Upgrade this module to v2 and check plans",
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual(res_v2["inline"], [])
+            self.assertEqual(res_v2["pointers"], [])
+            self.assertEqual(res_v2["estimated_tokens"], 0)
         finally:
             tmp.cleanup()
 

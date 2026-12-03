@@ -81,7 +81,7 @@ STOPWORDS = {
     "match", "matching", "message", "method", "methods", "mode", "model", "models", "modify",
     "module", "multiple", "name", "named", "names", "need", "needed", "needs", "next", "nice",
     "note", "notes", "number", "numbers", "object", "open", "option", "options", "order",
-    "output", "overview", "page", "pages", "part", "path", "paths", "pattern", "plan",
+    "output", "overview", "page", "pages", "part", "path", "paths", "pattern", "plan", "plans",
     "planning", "point", "possible", "print", "problem", "problems", "process", "project",
     "projects", "prompt", "prompts", "provide", "provided", "purpose", "question", "quick",
     "read", "reading", "real", "related", "remove", "rename", "repo", "report", "repository",
@@ -188,6 +188,15 @@ def _is_valid_token(tok):
     if any(ch.isdigit() for ch in tok) and len(tok) >= 2:
         return True
     return False
+
+
+def _is_technical_identifier(tok):
+    """Return True for compound or alphanumeric technical tokens (e.g. k8s, ec2, pg_stat_statements, firestore.rules)."""
+    if not tok or tok in GENERIC_SINGLE_TOKENS:
+        return False
+    if re.fullmatch(r"v\d+(?:\.\d+)*", tok):
+        return False
+    return any(ch in tok for ch in (".", "-", "_")) or any(ch.isdigit() for ch in tok)
 
 
 def tokenize(text, include_stems=True):
@@ -708,6 +717,7 @@ def search_index(
         matched_non_generic_in_name_or_tag = False
         matched_category_token = False
         matched_non_generic_desc = 0
+        matched_tech_id_desc = False
 
         for ctok in concept_tokens:
             forms = list(dict.fromkeys([ctok, _light_stem(ctok)]))
@@ -774,6 +784,8 @@ def search_index(
                     matched_category_token = True
                 if is_non_generic and form_desc_or_head:
                     matched_non_generic_desc += 1
+                    if _is_technical_identifier(ctok):
+                        matched_tech_id_desc = True
                 if form_high:
                     if is_non_generic:
                         specific_matched_terms.append(ctok)
@@ -822,7 +834,8 @@ def search_index(
             elif df_ratio > 0.35 or (df_ratio > 0.20 and not matched_in_name):
                 bm25_score *= 0.30
             elif not_name_or_tag and len(concept_tokens) >= 2:
-                bm25_score *= 0.45
+                if not (_is_technical_identifier(only_tok) and matched_in_desc_or_head):
+                    bm25_score *= 0.45
         elif not exact_name_hit and matched_concepts and all(c in GENERIC_SINGLE_TOKENS for c in matched_concepts):
             if matched_name_concepts < 2:
                 bm25_score *= 0.20
@@ -832,6 +845,7 @@ def search_index(
             and not matched_non_generic_in_name_or_tag
             and not matched_category_token
             and matched_non_generic_desc < 2
+            and not matched_tech_id_desc
             and matched_name_concepts < 2
         ):
             bm25_score *= 0.30
