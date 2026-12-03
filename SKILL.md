@@ -12,8 +12,9 @@ description: >-
 **Skill Vault** keeps active L1 context minimal (core skills only) while preserving instant, zero-approval access to all vaulted L2 domain skills:
 
 1. **Background Lifecycle Hooks (Primary Path)**:
-   - `SessionStart` incrementally syncs newly installed/updated plugin skills, refreshes `search_index.json`, and caches workspace fingerprints.
-   - `PreInvocation` / `UserPromptSubmit` / `BeforeAgent` scores prompts via BM25 (<100ms), injects top skills/pointers from L2, and adds **0 tokens** on unrelated turns.
+   - `SessionStart`: syncs plugin skills, refreshes `search_index.json`, caches workspace fingerprints.
+   - `PreInvocation` / `UserPromptSubmit` / `BeforeAgent`: BM25 (<100ms), multi-domain & pointer-promotion routing; **0 tokens** on unrelated turns.
+   - `PostToolUse` / `AfterTool`: matches high-signal domain files/globs mid-turn (`enable_file_triggers=true`; **0 tokens** on generic files).
 2. **Read-Only MCP Fallback (Mid-Turn Discovery)**:
    - If a task pivots mid-turn to a specialized domain not present in context, call the `skill-vault` MCP tools:
      - `list_skills(category?, include_descriptions?)` — List all vaulted L2 skill names grouped by category in one call.
@@ -29,8 +30,8 @@ description: >-
 # Install background hooks, read-only MCP server, and plugin bundle
 skill-vault setup --agent auto --scope global
 
-# Dry-run JIT router scoring, tiers, and estimated token usage for a prompt
-skill-vault route "<prompt>" [--workspace <path>] [--mode hybrid|inline|pointer]
+# Dry-run JIT router scoring, tiers, and estimated token usage for a prompt or file
+skill-vault route "<prompt>" [--file <path>] [--workspace <path>] [--mode hybrid|inline|pointer]
 
 # Search archived skills using the BM25 index
 skill-vault search "<query>" [--category "<Category>"] [--limit 10]

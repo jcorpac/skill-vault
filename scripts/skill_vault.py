@@ -2834,8 +2834,14 @@ class SkillVault:
 
     # --- JIT Router Debugging, Deduplication, Telemetry & Setup ---
 
-    def route(self, prompt, workspace_path=None, mode=None, as_json=False):
-        """Dry-run the JIT skill router against a prompt and inspect scores, tiers, and tokens."""
+    def route(self, prompt="", workspace_path=None, mode=None, as_json=False, files=None):
+        """Dry-run the JIT skill router against a prompt and/or file paths and inspect scores, tiers, and tokens."""
+        prompt = prompt or ""
+        files = [f for f in (files or []) if str(f or "").strip()]
+        if not prompt.strip() and not files:
+            print("[Error] Provide a prompt and/or --file <path> to route.")
+            return 1
+
         index_data = skill_router.load_or_build_index(
             archive_dir=self.archive_dir,
             base_dir=self.base_dir,
@@ -2850,14 +2856,70 @@ class SkillVault:
         if ws_target.exists():
             ws_cats = sorted(self.detect_workspace_categories(ws_target).keys())
 
-        result = skill_router.route_prompt(
-            index_data=index_data,
-            prompt=prompt,
-            archive_dir=self.archive_dir,
-            base_dir=self.base_dir,
-            workspace_categories=ws_cats,
-            routing_config=cfg,
-        )
+        if prompt.strip() and not files:
+            result = skill_router.route_prompt(
+                index_data=index_data,
+                prompt=prompt,
+                archive_dir=self.archive_dir,
+                base_dir=self.base_dir,
+                workspace_categories=ws_cats,
+                routing_config=cfg,
+            )
+        elif files and not prompt.strip():
+            result = skill_router.route_file_paths(
+                index_data=index_data,
+                file_paths=files,
+                archive_dir=self.archive_dir,
+                base_dir=self.base_dir,
+                workspace_categories=ws_cats,
+                routing_config=cfg,
+            )
+        else:
+            prompt_res = skill_router.route_prompt(
+                index_data=index_data,
+                prompt=prompt,
+                archive_dir=self.archive_dir,
+                base_dir=self.base_dir,
+                workspace_categories=ws_cats,
+                routing_config=cfg,
+            )
+            excl_inline = [i["canonical_key"] for i in prompt_res["inline"]]
+            excl_ptr = [p["canonical_key"] for p in prompt_res["pointers"]]
+            file_res = skill_router.route_file_paths(
+                index_data=index_data,
+                file_paths=files,
+                archive_dir=self.archive_dir,
+                base_dir=self.base_dir,
+                workspace_categories=ws_cats,
+                exclude_names=excl_inline,
+                exclude_pointer_names=excl_ptr,
+                routing_config=cfg,
+            )
+            merged_inline = list(prompt_res["inline"]) + list(file_res["inline"])
+            inlined_keys = {i["canonical_key"] for i in merged_inline}
+            merged_pointers = [
+                p for p in list(prompt_res["pointers"]) + list(file_res["pointers"])
+                if p["canonical_key"] not in inlined_keys
+            ]
+            merged_cands = list(prompt_res.get("candidates", []))
+            seen_cands = {c["canonical_key"] for c in merged_cands}
+            for c in file_res.get("candidates", []):
+                if c["canonical_key"] not in seen_cands:
+                    merged_cands.append(c)
+                    seen_cands.add(c["canonical_key"])
+            result = {
+                "inline": merged_inline,
+                "pointers": merged_pointers,
+                "candidates": merged_cands,
+                "estimated_tokens": prompt_res["estimated_tokens"] + file_res["estimated_tokens"],
+                "injection_text": "\n".join(
+                    t for t in (prompt_res.get("injection_text", ""), file_res.get("injection_text", "")) if t
+                ),
+                "ui_notice": " | ".join(
+                    n for n in (prompt_res.get("ui_notice", ""), file_res.get("ui_notice", "")) if n
+                ),
+                "ambiguous": prompt_res["ambiguous"] or file_res["ambiguous"],
+            }
 
         if as_json:
             payload = {
@@ -2895,6 +2957,8 @@ class SkillVault:
                     for c in result.get("candidates", [])[:8]
                 ],
             }
+            if files:
+                payload["files"] = files
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
 
@@ -3135,6 +3199,12 @@ class SkillVault:
 
         total = len(records)
         short_circuited = sum(1 for r in records if r.get("short_circuited"))
+        file_trigger_turns = sum(
+            1 for r in records
+            if r.get("trigger_source") == "file_paths"
+            or ":file_trigger" in str(r.get("event", ""))
+            or r.get("event") in ("PostToolUse", "AfterTool")
+        )
         zero_token = sum(1 for r in records if int(r.get("estimated_tokens", 0)) == 0)
         matched = [r for r in records if int(r.get("estimated_tokens", 0)) > 0]
         latencies = sorted(float(r.get("latency_ms", 0.0)) for r in records)
@@ -3153,6 +3223,7 @@ class SkillVault:
         summary = {
             "total_turns": total,
             "short_circuited_turns": short_circuited,
+            "file_trigger_turns": file_trigger_turns,
             "zero_token_turns": zero_token,
             "zero_token_pct": zero_pct,
             "matched_turns": len(matched),
@@ -3174,6 +3245,8 @@ class SkillVault:
             print("No routing telemetry recorded yet.")
             return 0
         print(f"  * Total Routed Turns:        {total} (short-circuited: {short_circuited})")
+        if file_trigger_turns:
+            print(f"  * File-Trigger Turns:        {file_trigger_turns}")
         print(f"  * Zero-Token Turns:          {zero_token} ({zero_pct}%)")
         print(f"  * Matched Turns:             {len(matched)} (avg ~{avg_tokens_matched} tokens)")
         print(f"  * Latency (avg / p95):       {avg_latency} ms / {p95_latency} ms")
@@ -3408,6 +3481,22 @@ class SkillVault:
                             }
                         ]
                     },
+                    "skill-vault-file-trigger": {
+                        "PostToolUse": [
+                            {
+                                "matcher": "read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": self._build_hook_command(
+                                            py, "scripts/hook_runner.py", "antigravity", "PostToolUse", vault_base_dir
+                                        ),
+                                        "timeout": 5,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
                 }
                 mcp_payload = {
                     "mcpServers": {
@@ -3467,16 +3556,22 @@ class SkillVault:
                         (cwd / ".claude" / "settings.json") if scope == "workspace" else (home / ".claude" / "settings.json")
                     )
                     evt_name = "UserPromptSubmit"
+                    post_tool_evt = "PostToolUse"
+                    post_tool_matcher = "Read|Edit|Write|MultiEdit"
                 elif target_agent == "gemini-cli":
                     cfg_file = Path(target_dir).resolve() if target_dir else (
                         (cwd / ".gemini" / "settings.json") if scope == "workspace" else (home / ".gemini" / "settings.json")
                     )
                     evt_name = "BeforeAgent"
+                    post_tool_evt = "AfterTool"
+                    post_tool_matcher = "read_file|replace|write_file"
                 else:
                     cfg_file = Path(target_dir).resolve() if target_dir else (
                         (cwd / ".cursor" / "mcp.json") if scope == "workspace" else (home / ".cursor" / "mcp.json")
                     )
                     evt_name = None
+                    post_tool_evt = None
+                    post_tool_matcher = ""
 
                 def _mutate(cfg):
                     mcp_servers = cfg.setdefault("mcpServers", {})
@@ -3487,7 +3582,10 @@ class SkillVault:
                     }
                     if evt_name:
                         hooks = cfg.setdefault("hooks", {})
-                        for hook_ev in ("SessionStart", evt_name):
+                        hook_specs = [("SessionStart", ""), (evt_name, "")]
+                        if post_tool_evt:
+                            hook_specs.append((post_tool_evt, post_tool_matcher))
+                        for hook_ev, hook_matcher in hook_specs:
                             groups = [
                                 g for g in hooks.get(hook_ev, [])
                                 if not any(
@@ -3496,7 +3594,7 @@ class SkillVault:
                                 )
                             ]
                             groups.append({
-                                "matcher": "",
+                                "matcher": hook_matcher,
                                 "hooks": [{
                                     "type": "command",
                                     "command": self._build_hook_command(
@@ -3824,8 +3922,9 @@ def main():
     p_srch.add_argument("--json", action="store_true", help="Output structured JSON")
 
     # Route (dry-run JIT router debugger)
-    p_route = subparsers.add_parser("route", help="Dry-run the background JIT skill router against a prompt")
-    p_route.add_argument("prompt", help="User prompt to evaluate")
+    p_route = subparsers.add_parser("route", help="Dry-run the background JIT skill router against a prompt or file paths")
+    p_route.add_argument("prompt", nargs="?", default="", help="User prompt to evaluate")
+    p_route.add_argument("--file", action="append", dest="files", help="File path to evaluate for mid-turn file-trigger routing (repeatable)")
     p_route.add_argument("--workspace", help="Optional workspace path for soft stack tie-breaking")
     p_route.add_argument("--mode", choices=["hybrid", "inline", "pointer"], help="Override routing mode")
     p_route.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -3950,7 +4049,7 @@ def main():
     elif args.command == "search":
         mgr.search(query=args.query, category=args.category, limit=args.limit, as_json=args.json)
     elif args.command == "route":
-        sys.exit(mgr.route(prompt=args.prompt, workspace_path=args.workspace, mode=args.mode, as_json=args.json))
+        sys.exit(mgr.route(prompt=args.prompt, workspace_path=args.workspace, mode=args.mode, as_json=args.json, files=args.files))
     elif args.command == "dedupe":
         sys.exit(mgr.dedupe(dry_run=args.dry_run))
     elif args.command == "stats":

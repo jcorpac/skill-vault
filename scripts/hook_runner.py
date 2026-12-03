@@ -128,15 +128,15 @@ def _detect_harness(requested_harness, payload, cli_event):
     }
     if payload.get("hookEventName") in antigravity_events:
         return "antigravity"
-    if any(k in payload for k in ("lastUserInput", "conversationId", "workspacePaths", "invocationNum")):
+    if any(k in payload for k in ("lastUserInput", "conversationId", "workspacePaths", "invocationNum", "toolCall")):
         return "antigravity"
     if cli_event == "PreInvocation":
         return "antigravity"
 
     hook_evt = payload.get("hook_event_name") or cli_event or ""
-    if hook_evt == "BeforeAgent":
+    if hook_evt in ("BeforeAgent", "AfterTool"):
         return "gemini-cli"
-    if hook_evt == "UserPromptSubmit" or ("session_id" in payload and "prompt" in payload):
+    if hook_evt in ("UserPromptSubmit", "PostToolUse") or ("session_id" in payload and ("prompt" in payload or "tool_input" in payload)):
         return "claude"
 
     return "antigravity"
@@ -266,6 +266,164 @@ def _handle_session_start(base_dir, archive_dir, payload, routing_cfg):
     return {}
 
 
+def _extract_tool_file_paths(payload):
+    """Extract file paths from Antigravity toolCall.args or Claude/Gemini tool_input."""
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), dict):
+        args = tool_call["args"]
+    elif isinstance(payload.get("tool_input"), dict):
+        args = payload["tool_input"]
+    else:
+        return []
+
+    paths = []
+    seen = set()
+    for key in ("Path", "path", "file_path", "filePath", "AbsolutePath", "TargetFile", "FilePath", "paths", "file_paths"):
+        val = args.get(key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                paths.append(cleaned)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        paths.append(cleaned)
+    return paths
+
+
+def _get_workspace_categories(base_dir, archive_dir, workspace_paths):
+    ws_cats = skill_router.get_cached_workspace_categories(archive_dir, workspace_paths)
+    if ws_cats is None and workspace_paths:
+        ws_cats_set = set()
+        try:
+            from skill_vault import SkillVault  # noqa: E402
+
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                mgr = SkillVault(base_dir=str(base_dir))
+                for wsp in workspace_paths:
+                    if wsp and Path(wsp).exists():
+                        ws_cats_set.update(mgr.detect_workspace_categories(wsp).keys())
+            ws_cats = sorted(ws_cats_set)
+            skill_router.cache_workspace_categories(archive_dir, workspace_paths, ws_cats)
+        except Exception:
+            ws_cats = []
+    return ws_cats
+
+
+def _format_injection_output(harness, routing_cfg, result, event_name=None):
+    injection_text = result.get("injection_text", "")
+    if not injection_text:
+        return {}
+
+    if harness == "antigravity":
+        metadata = {}
+        if routing_cfg.get("show_ui_notice") and result.get("ui_notice"):
+            metadata["user_markdown"] = result["ui_notice"]
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": injection_text,
+                        "metadata": metadata,
+                    }
+                }
+            ]
+        }
+
+    hook_evt = event_name or ("BeforeAgent" if harness == "gemini-cli" else "UserPromptSubmit")
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": hook_evt,
+            "additionalContext": injection_text,
+        }
+    }
+
+
+def _route_and_record_file_paths(base_dir, archive_dir, workspace_paths, conv_state, file_paths, routing_cfg):
+    index_data = skill_router.load_or_build_index(archive_dir=archive_dir, base_dir=base_dir)
+    if not index_data.get("skills"):
+        return None
+    ws_cats = _get_workspace_categories(base_dir, archive_dir, workspace_paths)
+    active_names = _fast_active_skill_names(base_dir, workspace_paths)
+    exclude_names = active_names | conv_state.get_injected_skills()
+    exclude_pointer_names = conv_state.get_pointed_skills()
+
+    result = skill_router.route_file_paths(
+        index_data=index_data,
+        file_paths=file_paths,
+        archive_dir=archive_dir,
+        base_dir=base_dir,
+        workspace_categories=ws_cats,
+        exclude_names=exclude_names,
+        exclude_pointer_names=exclude_pointer_names,
+        routing_config=routing_cfg,
+    )
+    if result["inline"] or result["pointers"]:
+        conv_state.record_file_trigger(
+            inline_keys=[item["canonical_key"] for item in result["inline"]],
+            pointer_keys=[item["canonical_key"] for item in result["pointers"]],
+        )
+    return result
+
+
+def _handle_post_tool_hook(base_dir, archive_dir, payload, harness, event_name, routing_cfg, start_time):
+    """Stage or immediately route newly read/edited file paths for mid-turn L2 discovery."""
+    if not routing_cfg.get("enabled", True) or not routing_cfg.get("enable_file_triggers", True):
+        return {}
+    if not archive_dir.exists():
+        return {}
+
+    file_paths = _extract_tool_file_paths(payload)
+    if not file_paths:
+        return {}
+
+    conversation_id = payload.get("conversationId") or payload.get("session_id") or "default"
+    conv_state = skill_router.ConversationState(archive_dir, conversation_id)
+
+    if harness == "antigravity":
+        conv_state.stage_file_paths(file_paths)
+        return {}
+
+    new_paths = conv_state.mark_seen_file_paths(file_paths)
+    if not new_paths:
+        return {}
+
+    workspace_paths = payload.get("workspacePaths") or ([payload["cwd"]] if payload.get("cwd") else [])
+    result = _route_and_record_file_paths(
+        base_dir=base_dir,
+        archive_dir=archive_dir,
+        workspace_paths=workspace_paths,
+        conv_state=conv_state,
+        file_paths=new_paths,
+        routing_cfg=routing_cfg,
+    )
+    if result is None:
+        return {}
+
+    latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+    skill_router.log_routing_event(
+        archive_dir,
+        {
+            "ts": round(time.time(), 3),
+            "event": event_name,
+            "trigger_source": "file_paths",
+            "harness": harness,
+            "latency_ms": latency_ms,
+            "matched_inline": [i["name"] for i in result["inline"]],
+            "matched_pointers": [p["name"] for p in result["pointers"]],
+            "estimated_tokens": result["estimated_tokens"],
+            "short_circuited": False,
+        },
+    )
+    hook_evt = "AfterTool" if harness == "gemini-cli" else "PostToolUse"
+    return _format_injection_output(harness, routing_cfg, result, event_name=hook_evt)
+
+
 def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, routing_cfg, start_time):
     """Route user prompt against L2 index and emit harness-native injection JSON."""
     if not routing_cfg.get("enabled", True):
@@ -287,6 +445,34 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
     input_hash = hashlib.sha256(prompt.strip().encode("utf-8", errors="ignore")).hexdigest()[:16]
 
     if conv_state.should_short_circuit(input_hash, invocation_num=invocation_num, initial_num_steps=initial_num_steps):
+        if routing_cfg.get("enable_file_triggers", True) and conv_state.has_pending_file_paths():
+            pending_paths = conv_state.pop_pending_file_paths()
+            result = _route_and_record_file_paths(
+                base_dir=base_dir,
+                archive_dir=archive_dir,
+                workspace_paths=workspace_paths,
+                conv_state=conv_state,
+                file_paths=pending_paths,
+                routing_cfg=routing_cfg,
+            )
+            if result is not None:
+                latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                skill_router.log_routing_event(
+                    archive_dir,
+                    {
+                        "ts": round(time.time(), 3),
+                        "event": f"{event_name}:file_trigger",
+                        "trigger_source": "file_paths",
+                        "harness": harness,
+                        "latency_ms": latency_ms,
+                        "matched_inline": [i["name"] for i in result["inline"]],
+                        "matched_pointers": [p["name"] for p in result["pointers"]],
+                        "estimated_tokens": result["estimated_tokens"],
+                        "short_circuited": False,
+                    },
+                )
+                return _format_injection_output(harness, routing_cfg, result)
+
         latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
         skill_router.log_routing_event(
             archive_dir,
@@ -302,6 +488,8 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
             },
         )
         return {}
+
+    conv_state.clear_pending_file_paths()
 
     # Fast zero-token early exit before loading search_index.json or workspace cache
     if not skill_router.tokenize(prompt, include_stems=False):
@@ -333,22 +521,7 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
         return {}
 
     # Cached workspace stack categories (compute once if cache miss)
-    ws_cats = skill_router.get_cached_workspace_categories(archive_dir, workspace_paths)
-    if ws_cats is None and workspace_paths:
-        ws_cats_set = set()
-        try:
-            from skill_vault import SkillVault  # noqa: E402
-
-            sink = io.StringIO()
-            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                mgr = SkillVault(base_dir=str(base_dir))
-                for wsp in workspace_paths:
-                    if wsp and Path(wsp).exists():
-                        ws_cats_set.update(mgr.detect_workspace_categories(wsp).keys())
-            ws_cats = sorted(ws_cats_set)
-            skill_router.cache_workspace_categories(archive_dir, workspace_paths, ws_cats)
-        except Exception:
-            ws_cats = []
+    ws_cats = _get_workspace_categories(base_dir, archive_dir, workspace_paths)
 
     active_names = _fast_active_skill_names(base_dir, workspace_paths)
     exclude_names = active_names | conv_state.get_injected_skills()
@@ -389,32 +562,7 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
         },
     )
 
-    injection_text = result.get("injection_text", "")
-    if not injection_text:
-        return {}
-
-    if harness == "antigravity":
-        metadata = {}
-        if routing_cfg.get("show_ui_notice") and result.get("ui_notice"):
-            metadata["user_markdown"] = result["ui_notice"]
-        return {
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": injection_text,
-                        "metadata": metadata,
-                    }
-                }
-            ]
-        }
-
-    hook_evt = "BeforeAgent" if harness == "gemini-cli" else "UserPromptSubmit"
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": hook_evt,
-            "additionalContext": injection_text,
-        }
-    }
+    return _format_injection_output(harness, routing_cfg, result)
 
 
 def _record_hook_error(archive_dir, err):
@@ -467,6 +615,16 @@ def main():
             out = _handle_session_start(base_dir, archive_dir, payload, routing_cfg)
         elif event_name in ("PreInvocation", "UserPromptSubmit", "BeforeAgent"):
             out = _handle_prompt_hook(
+                base_dir=base_dir,
+                archive_dir=archive_dir,
+                payload=payload,
+                harness=harness,
+                event_name=event_name,
+                routing_cfg=routing_cfg,
+                start_time=start_time,
+            )
+        elif event_name in ("PostToolUse", "AfterTool"):
+            out = _handle_post_tool_hook(
                 base_dir=base_dir,
                 archive_dir=archive_dir,
                 payload=payload,

@@ -709,6 +709,9 @@ class TestHooksAndMCP(unittest.TestCase):
         )
         self.assertTrue((plugin_target / "plugin.json").exists())
         self.assertTrue((plugin_target / "hooks.json").exists())
+        hooks_data = json.loads((plugin_target / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("skill-vault-file-trigger", hooks_data)
+        self.assertIn("PostToolUse", hooks_data["skill-vault-file-trigger"])
         self.assertTrue((plugin_target / "mcp_config.json").exists())
         self.assertTrue((plugin_target / "scripts" / "hook_runner.py").exists())
         self.assertTrue((plugin_target / "skills" / "skill-vault" / "SKILL.md").exists())
@@ -736,6 +739,7 @@ class TestHooksAndMCP(unittest.TestCase):
         claude_data = json.loads(claude_cfg.read_text(encoding="utf-8"))
         self.assertIn("skill-vault", claude_data["mcpServers"])
         self.assertIn("UserPromptSubmit", claude_data["hooks"])
+        self.assertIn("PostToolUse", claude_data["hooks"])
 
         # Uninstall restores L2 skills to L1 and cleans plugin + Claude wiring
         self.assertEqual(self.mgr.uninstall(), 0)
@@ -744,6 +748,7 @@ class TestHooksAndMCP(unittest.TestCase):
         claude_after = json.loads(claude_cfg.read_text(encoding="utf-8"))
         self.assertNotIn("skill-vault", claude_after.get("mcpServers", {}))
         self.assertNotIn("UserPromptSubmit", claude_after.get("hooks", {}))
+        self.assertNotIn("PostToolUse", claude_after.get("hooks", {}))
 
     def test_v2_cli_subcommands(self):
         """Test route, recategorize --auto, dedupe --dry-run, and stats via subprocess CLI."""
@@ -757,6 +762,16 @@ class TestHooksAndMCP(unittest.TestCase):
         self.assertEqual(r_route.returncode, 0, r_route.stderr)
         route_data = json.loads(r_route.stdout)
         self.assertEqual(route_data["inline"][0]["name"], "cloud-sql-postgres-monitor")
+
+        r_route_file = subprocess.run(
+            cli + ["route", "--file", "robot.mjcf", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_route_file.returncode, 0, r_route_file.stderr)
+        route_file_data = json.loads(r_route_file.stdout)
+        self.assertEqual(route_file_data["files"], ["robot.mjcf"])
+        self.assertEqual(route_file_data["inline"][0]["name"], "mujoco-mjcf-author")
 
         r_recat = subprocess.run(cli + ["recategorize", "--auto", "--dry-run"], capture_output=True, text=True)
         self.assertEqual(r_recat.returncode, 0, r_recat.stderr)
@@ -898,6 +913,159 @@ class TestHooksAndMCP(unittest.TestCase):
         self.assertIn("alloydbomnimonitor", conv_state.get_injected_skills())
         self.assertNotIn("alloydbomnicontainer", conv_state.get_pointed_skills())
         self.assertNotIn("alloydbomnimonitor", conv_state.get_pointed_skills())
+
+    def test_antigravity_mid_turn_file_trigger_handoff_and_dedup(self):
+        """Antigravity PostToolUse stages unseen file paths and next PreInvocation injects matched L2 skills."""
+        self._add_archived_skill(
+            "firebase_security_rules_auditor",
+            "Firebase",
+            "Audit firestore.rules and Firebase Storage security rules for access control leaks.",
+        )
+        for idx in range(4):
+            self._add_archived_skill(
+                f"misc-helper-{idx}",
+                f"Misc {idx}",
+                f"Miscellaneous helper utility {idx}.",
+            )
+        self.mgr.reindex()
+
+        # 1. Generic prompt -> 0 tokens
+        out1 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-ag",
+            "invocationNum": 1,
+            "initialNumSteps": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertEqual(out1, {})
+
+        # 2. PostToolUse on firestore.rules -> stages path and returns {} (never overwriteResult)
+        post1 = self._run_hook(json.dumps({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-file-ag",
+            "toolCall": {"id": "t1", "name": "read_file", "args": {"Path": "C:\\repo\\firestore.rules"}},
+        }))
+        self.assertEqual(post1, {})
+
+        # 3. Next PreInvocation (same lastUserInput) -> drains staged path and injects Firestore skill
+        out2 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-ag",
+            "invocationNum": 2,
+            "initialNumSteps": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertIn("injectSteps", out2)
+        self.assertIn(
+            '<skill name="firebase_security_rules_auditor"',
+            out2["injectSteps"][0]["systemMessage"]["systemMessage"],
+        )
+
+        # 4. Next PreInvocation with no pending paths -> short-circuits to {}
+        out3 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-ag",
+            "invocationNum": 3,
+            "initialNumSteps": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertEqual(out3, {})
+
+        # 5. PostToolUse on generic files -> next PreInvocation returns {} (0 tokens)
+        for gpath in ("README.md", "scripts/utils.py"):
+            self._run_hook(json.dumps({
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-file-ag",
+                "toolCall": {"id": "tg", "name": "read_file", "args": {"Path": gpath}},
+            }))
+        out4 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-ag",
+            "invocationNum": 4,
+            "initialNumSteps": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertEqual(out4, {})
+
+        # 6. Repeat PostToolUse on already-seen firestore.rules -> returns {}
+        self._run_hook(json.dumps({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-file-ag",
+            "toolCall": {"id": "t2", "name": "read_file", "args": {"Path": "C:\\repo\\firestore.rules"}},
+        }))
+        out5 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-ag",
+            "invocationNum": 5,
+            "initialNumSteps": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertEqual(out5, {})
+
+        # 7. enable_file_triggers=false disables file triggers cleanly
+        self.mgr.manage_config(set_routing=[["enable_file_triggers", "false"]])
+        self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-off",
+            "invocationNum": 1,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self._run_hook(json.dumps({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-file-off",
+            "toolCall": {"id": "toff", "name": "read_file", "args": {"Path": "C:\\repo\\firestore.rules"}},
+        }))
+        out_off = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-file-off",
+            "invocationNum": 2,
+            "lastUserInput": "Fix the bug in this repo",
+        }))
+        self.assertEqual(out_off, {})
+
+    def test_claude_post_tool_use_and_gemini_after_tool_file_triggers(self):
+        """Claude Code PostToolUse and Gemini CLI AfterTool emit direct additionalContext with path dedup."""
+        claude_out = self._run_hook(json.dumps({
+            "hook_event_name": "PostToolUse",
+            "session_id": "claude-ft-1",
+            "tool_input": {"file_path": "/repo/robot.mjcf"},
+            "cwd": str(self.base_dir),
+        }))
+        self.assertEqual(claude_out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn("mujoco-mjcf-author", claude_out["hookSpecificOutput"]["additionalContext"])
+
+        claude_dup = self._run_hook(json.dumps({
+            "hook_event_name": "PostToolUse",
+            "session_id": "claude-ft-1",
+            "tool_input": {"file_path": "/repo/robot.mjcf"},
+            "cwd": str(self.base_dir),
+        }))
+        self.assertEqual(claude_dup, {})
+
+        claude_gen = self._run_hook(json.dumps({
+            "hook_event_name": "PostToolUse",
+            "session_id": "claude-ft-1",
+            "tool_input": {"file_path": "/repo/README.md"},
+            "cwd": str(self.base_dir),
+        }))
+        self.assertEqual(claude_gen, {})
+
+        gemini_out = self._run_hook(json.dumps({
+            "hook_event_name": "AfterTool",
+            "session_id": "gem-ft-1",
+            "tool_input": {"path": "/repo/robot.mjcf"},
+            "cwd": str(self.base_dir),
+        }))
+        self.assertEqual(gemini_out["hookSpecificOutput"]["hookEventName"], "AfterTool")
+        self.assertIn("mujoco-mjcf-author", gemini_out["hookSpecificOutput"]["additionalContext"])
+
+        gemini_dup = self._run_hook(json.dumps({
+            "hook_event_name": "AfterTool",
+            "session_id": "gem-ft-1",
+            "tool_input": {"path": "/repo/robot.mjcf"},
+            "cwd": str(self.base_dir),
+        }))
+        self.assertEqual(gemini_dup, {})
 
 
 if __name__ == "__main__":

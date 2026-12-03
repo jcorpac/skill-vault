@@ -35,6 +35,8 @@ Loading 50–250+ specialized skills into active AI prompts causes:
            ├─ Unrelated prompt  ──► Injects 0 tokens
            ├─ High confidence   ──► Inlines top 1–2 SKILL.md (<=12 KB cap)
            └─ Broad / medium    ──► Emits 1-line compact pointers
+     • PostToolUse / AfterTool (file triggers; toggle via enable_file_triggers)
+       └─► Matches opened domain files/globs mid-turn (0 tokens on generic files)
                │                                        │
                └───────────────────┬────────────────────┘
                                    ▼
@@ -78,7 +80,7 @@ python scripts/skill_vault.py verify --fix
 | Command | Description |
 | :--- | :--- |
 | `skill-vault setup` | Install background hooks, read-only MCP server, and plugin bundle (`--agent`, `--scope`, `--migrate-archive`, `--dry-run`). |
-| `skill-vault route "<prompt>"` | Dry-run the JIT router and inspect BM25 scores, tiers (`INLINE`/`POINTER`), and estimated token budget. |
+| `skill-vault route "<prompt>"` | Dry-run the JIT router (`--file <path>` supported) and inspect BM25 scores, tiers, and token budget. |
 | `skill-vault stats` | Summarize local routing telemetry (`0`-token turn %, avg/p95 latency, top matched skills). |
 | `skill-vault search "<query>"` | Multi-term BM25 search across skill names, tags, descriptions, headings, and body identifiers. |
 | `skill-vault sync` | Scan plugins & active dirs, ingest updates, prune non-core skills (automatically protecting hook/MCP dependencies). |

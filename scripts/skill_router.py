@@ -7,6 +7,7 @@ directly from cold storage (L2) without modifying SKILL.md files or bloating L1.
 """
 
 from collections import Counter
+import fnmatch
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ from pathlib import Path
 import re
 import time
 
-INDEX_SCHEMA_VERSION = 3
+INDEX_SCHEMA_VERSION = 4
 
 DEFAULT_ROUTING_CONFIG = {
     "enabled": True,
@@ -33,6 +34,9 @@ DEFAULT_ROUTING_CONFIG = {
     "compact_router_prompt": False,
     "show_ui_notice": False,
     "always_exclude": [],
+    "enable_file_triggers": True,
+    "file_trigger_max_inline": 1,
+    "file_trigger_max_pointers": 3,
 }
 
 FIELD_WEIGHTS = {
@@ -426,6 +430,7 @@ def _extract_skill_fields(skill_name, category, skill_dir, skill_md_path):
         "canonical_key": canonicalize_skill_name(skill_name),
         "category": category or "General & Utility Skills",
         "description": description,
+        "globs": list(meta.get("globs", [])),
         "version_tuple": list(ver_tuple) if ver_tuple is not None else None,
         "mtime": latest_mtime,
         "skill_md_bytes": skill_md_bytes,
@@ -981,21 +986,92 @@ def _truncate_skill_body(text, max_chars, skill_name):
     return snippet + notice, True
 
 
-def route_prompt(
-    index_data,
-    prompt,
-    archive_dir,
-    base_dir=None,
-    workspace_categories=None,
-    exclude_names=None,
-    exclude_pointer_names=None,
-    routing_config=None,
-):
-    """Select confidence-tiered skills (inline / pointer / none) and format injection text."""
-    cfg = dict(DEFAULT_ROUTING_CONFIG)
-    if routing_config:
-        cfg.update(routing_config)
+GENERIC_FILE_BASENAMES = {
+    "readme.md", "license", "license.md", "changelog.md", "contributing.md",
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "tsconfig.json", "jsconfig.json", "pyproject.toml", "setup.py", "setup.cfg",
+    "requirements.txt", "pipfile", "pipfile.lock", "poetry.lock", "uv.lock",
+    "makefile", "cmakelists.txt", ".gitignore", ".gitattributes", ".editorconfig",
+    ".env", ".env.example", ".env.local", "config.json", "config.yaml", "config.yml",
+    "settings.json", "app.json", "index.js", "index.ts", "index.html", "index.py",
+    "main.py", "app.py", "utils.py", "helpers.py", "test.py", "types.ts",
+    "constants.ts", "skill.md",
+}
 
+HIGH_SIGNAL_FILE_PATTERNS = (
+    ("firestore.rules", "firestore.rules firestore security rules"),
+    ("storage.rules", "firebase storage security rules"),
+    ("firebase.json", "firebase firestore hosting"),
+    (".firebaserc", "firebase project"),
+    ("*.mjcf", "mujoco mjcf"),
+    ("*.urdf", "urdf robotics mujoco"),
+    ("*.pdb", "protein pdb structure"),
+    ("*.cif", "protein mmcif pdb structure"),
+    ("*.mmcif", "protein mmcif pdb structure"),
+    ("*.fasta", "fasta bioinformatics sequence"),
+    ("*.fa", "fasta bioinformatics sequence"),
+    ("*.vcf", "vcf variant genome bioinformatics"),
+    ("*.bam", "bam genome bioinformatics"),
+    ("dbt_project.yml", "dbt bigquery warehouse"),
+    ("dataform.json", "dataform bigquery"),
+    ("bigquery.json", "bigquery sql"),
+    ("pubspec.yaml", "flutter dart pubspec"),
+    ("*.dart", "dart flutter"),
+    ("androidmanifest.xml", "android manifest"),
+    ("build.gradle", "android gradle"),
+    ("build.gradle.kts", "android gradle kotlin"),
+    ("playwright.config.*", "playwright e2e test"),
+    ("cypress.config.*", "cypress e2e test"),
+    ("schema.prisma", "prisma database schema"),
+    ("drizzle.config.*", "drizzle database schema"),
+    ("chart.yaml", "helm kubernetes"),
+    ("*.tf", "terraform infrastructure"),
+    ("dockerfile", "docker container"),
+    ("docker-compose.yml", "docker compose container"),
+    ("docker-compose.yaml", "docker compose container"),
+    ("cloudbuild.yaml", "gcp cloudbuild"),
+    ("cloudbuild.json", "gcp cloudbuild"),
+    ("airflow.cfg", "airflow composer dag"),
+    ("alloydb.json", "alloydb"),
+    ("cloudsql.json", "cloudsql postgres mysql"),
+    ("*.proto", "protobuf grpc"),
+    ("*.sol", "solidity smart contract"),
+)
+
+
+def _glob_matches_path(pattern, norm_path_lower, basename_lower):
+    """Match a skill or file-trigger glob pattern against normalized POSIX path and basename."""
+    pat = str(pattern or "").strip().replace("\\", "/").lower()
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if not pat:
+        return False
+    if "/" not in pat:
+        return fnmatch.fnmatch(basename_lower, pat)
+    if pat.startswith("**/"):
+        tail = pat
+        while tail.startswith("**/"):
+            tail = tail[3:]
+        if not tail:
+            return False
+        if fnmatch.fnmatch(norm_path_lower, pat) or fnmatch.fnmatch(norm_path_lower, f"*/{tail}") or fnmatch.fnmatch(norm_path_lower, tail):
+            return True
+        if "/" not in tail and fnmatch.fnmatch(basename_lower, tail):
+            return True
+        return False
+    return fnmatch.fnmatch(norm_path_lower, pat) or fnmatch.fnmatch(norm_path_lower, f"*/{pat}")
+
+
+def _finalize_route_candidates(
+    all_candidates,
+    archive_dir,
+    base_dir,
+    already_loaded_canon,
+    exclude_pointer_canon,
+    cfg,
+    inline_header=None,
+):
+    """Apply floors, ambiguity detection, diversification, budgeting, and formatting to ranked candidates."""
     empty_result = {
         "inline": [],
         "pointers": [],
@@ -1006,9 +1082,6 @@ def route_prompt(
         "ambiguous": False,
     }
 
-    if not cfg.get("enabled", True) or not (prompt or "").strip():
-        return empty_result
-
     mode = str(cfg.get("mode", "hybrid")).lower()
     min_pointer = float(cfg.get("min_score_pointer", 2.8))
     min_inline = float(cfg.get("min_score_inline", 5.5))
@@ -1017,24 +1090,8 @@ def route_prompt(
     max_inline_chars = int(cfg.get("max_inline_chars", 12000))
     max_single_chars = int(cfg.get("max_single_skill_chars", 9000))
     margin_ratio = float(cfg.get("inline_margin_ratio", 1.15))
-
-    always_excl = set(cfg.get("always_exclude", []) or [])
-    already_loaded_canon = {
-        canonicalize_skill_name(n) for n in (exclude_names or []) if n
-    }
-    exclude_pointer_canon = {
-        canonicalize_skill_name(n) for n in (exclude_pointer_names or []) if n
-    }
     cand_limit = max(12, max_inline + max_pointers + 4)
 
-    all_candidates = search_index(
-        index_data=index_data,
-        query=prompt,
-        workspace_categories=workspace_categories,
-        exclude_names=always_excl,
-        limit=None,
-        routing_config=cfg,
-    )
     candidates = [
         c for c in all_candidates if c["canonical_key"] not in already_loaded_canon
     ][:cand_limit]
@@ -1216,7 +1273,8 @@ def route_prompt(
     sections = ["<skill_vault_context>"]
     if inline_items:
         sections.append(
-            "Relevant skills automatically loaded from cold storage (L2) for this request:"
+            inline_header
+            or "Relevant skills automatically loaded from cold storage (L2) for this request:"
         )
         for item in inline_items:
             companions = item.get("companion_files", [])
@@ -1273,6 +1331,206 @@ def route_prompt(
     }
 
 
+def route_prompt(
+    index_data,
+    prompt,
+    archive_dir,
+    base_dir=None,
+    workspace_categories=None,
+    exclude_names=None,
+    exclude_pointer_names=None,
+    routing_config=None,
+):
+    """Select confidence-tiered skills (inline / pointer / none) and format injection text."""
+    cfg = dict(DEFAULT_ROUTING_CONFIG)
+    if routing_config:
+        cfg.update(routing_config)
+
+    empty_result = {
+        "inline": [],
+        "pointers": [],
+        "candidates": [],
+        "estimated_tokens": 0,
+        "injection_text": "",
+        "ui_notice": "",
+        "ambiguous": False,
+    }
+
+    if not cfg.get("enabled", True) or not (prompt or "").strip():
+        return empty_result
+
+    always_excl = set(cfg.get("always_exclude", []) or [])
+    already_loaded_canon = {
+        canonicalize_skill_name(n) for n in (exclude_names or []) if n
+    }
+    exclude_pointer_canon = {
+        canonicalize_skill_name(n) for n in (exclude_pointer_names or []) if n
+    }
+
+    all_candidates = search_index(
+        index_data=index_data,
+        query=prompt,
+        workspace_categories=workspace_categories,
+        exclude_names=always_excl,
+        limit=None,
+        routing_config=cfg,
+    )
+
+    return _finalize_route_candidates(
+        all_candidates=all_candidates,
+        archive_dir=archive_dir,
+        base_dir=base_dir,
+        already_loaded_canon=already_loaded_canon,
+        exclude_pointer_canon=exclude_pointer_canon,
+        cfg=cfg,
+    )
+
+
+def route_file_paths(
+    index_data,
+    file_paths,
+    archive_dir,
+    base_dir=None,
+    workspace_categories=None,
+    exclude_names=None,
+    exclude_pointer_names=None,
+    routing_config=None,
+):
+    """Route newly read/edited file paths against skill globs and high-signal domain patterns."""
+    cfg = dict(DEFAULT_ROUTING_CONFIG)
+    if routing_config:
+        cfg.update(routing_config)
+
+    empty_result = {
+        "inline": [],
+        "pointers": [],
+        "candidates": [],
+        "estimated_tokens": 0,
+        "injection_text": "",
+        "ui_notice": "",
+        "ambiguous": False,
+    }
+
+    if not cfg.get("enabled", True) or not cfg.get("enable_file_triggers", True) or not file_paths:
+        return empty_result
+
+    norm_files = []
+    for raw_p in file_paths:
+        s = str(raw_p or "").strip().replace("\\", "/").lower()
+        if not s:
+            continue
+        base = s.rsplit("/", 1)[-1]
+        norm_files.append((s, base))
+    if not norm_files:
+        return empty_result
+
+    ft_cfg = dict(cfg)
+    ft_cfg["max_inline_skills"] = int(cfg.get("file_trigger_max_inline", 1))
+    ft_cfg["max_pointer_skills"] = int(cfg.get("file_trigger_max_pointers", 3))
+
+    always_excl = set(cfg.get("always_exclude", []) or [])
+    always_excl_canon = {canonicalize_skill_name(n) for n in always_excl if n}
+    already_loaded_canon = {
+        canonicalize_skill_name(n) for n in (exclude_names or []) if n
+    }
+    exclude_pointer_canon = {
+        canonicalize_skill_name(n) for n in (exclude_pointer_names or []) if n
+    }
+
+    skills = index_data.get("skills", [])
+    doc_count = index_data.get("doc_count", len(skills))
+    df_map = index_data.get("df", {})
+
+    glob_candidates = {}
+    for entry in skills:
+        ckey = entry.get("canonical_key") or canonicalize_skill_name(entry.get("name"))
+        if ckey in always_excl_canon:
+            continue
+        globs = entry.get("globs") or []
+        if not globs:
+            continue
+        matched_globs = []
+        for g in globs:
+            for norm_path, basename in norm_files:
+                if _glob_matches_path(g, norm_path, basename):
+                    matched_globs.append(g)
+                    break
+        if matched_globs:
+            glob_candidates[ckey] = {
+                "name": entry["name"],
+                "canonical_key": ckey,
+                "category": entry.get("category", "General & Utility Skills"),
+                "score": 12.0,
+                "base_score": 12.0,
+                "matched_terms": list(dict.fromkeys(matched_globs)),
+                "specific_matched_terms": list(dict.fromkeys(matched_globs)),
+                "description": entry.get("description", ""),
+                "archived_path": entry.get("archived_path", ""),
+                "resolved_path": entry.get("resolved_path", ""),
+                "runtime_dir": entry.get("runtime_dir", ""),
+                "skill_md_bytes": entry.get("skill_md_bytes", 0),
+                "companion_files": entry.get("companion_files", []),
+                "aliases": entry.get("aliases", [entry["name"]]),
+                "exact_name_hit": False,
+            }
+
+    query_parts = []
+    for norm_path, basename in norm_files:
+        for pat, q_terms in HIGH_SIGNAL_FILE_PATTERNS:
+            if _glob_matches_path(pat, norm_path, basename):
+                query_parts.append(q_terms)
+        if (
+            basename not in GENERIC_FILE_BASENAMES
+            and any(ch in basename for ch in (".", "-", "_"))
+            and 0 < df_map.get(basename, 0) <= max(4, int(doc_count * 0.15))
+        ):
+            query_parts.append(basename)
+
+    if not glob_candidates and not query_parts:
+        return empty_result
+
+    search_candidates = []
+    if query_parts:
+        query = " ".join(dict.fromkeys(query_parts))
+        search_candidates = search_index(
+            index_data=index_data,
+            query=query,
+            workspace_categories=workspace_categories,
+            exclude_names=always_excl,
+            limit=None,
+            routing_config=ft_cfg,
+        )
+
+    merged = dict(glob_candidates)
+    for sc in search_candidates:
+        ckey = sc["canonical_key"]
+        if ckey in merged:
+            gc = merged[ckey]
+            combined_terms = list(dict.fromkeys(gc["matched_terms"] + sc.get("matched_terms", [])))
+            combined_spec = list(dict.fromkeys(gc["specific_matched_terms"] + sc.get("specific_matched_terms", [])))
+            top_score = round(max(gc["score"], sc["score"]) + 2.0, 3)
+            gc["score"] = top_score
+            gc["base_score"] = top_score
+            gc["matched_terms"] = combined_terms
+            gc["specific_matched_terms"] = combined_spec
+        else:
+            merged[ckey] = sc
+
+    all_candidates = sorted(merged.values(), key=lambda r: (-r["score"], r["name"].lower()))
+    if not all_candidates:
+        return empty_result
+
+    return _finalize_route_candidates(
+        all_candidates=all_candidates,
+        archive_dir=archive_dir,
+        base_dir=base_dir,
+        already_loaded_canon=already_loaded_canon,
+        exclude_pointer_canon=exclude_pointer_canon,
+        cfg=ft_cfg,
+        inline_header="Relevant skills automatically loaded from cold storage (L2) based on opened/edited workspace files:",
+    )
+
+
 # --- Per-Conversation State, Workspace Cache & Telemetry ---
 
 
@@ -1315,6 +1573,8 @@ class ConversationState:
             "last_initial_steps": None,
             "injected_skills": [],
             "pointed_skills": [],
+            "seen_file_paths": [],
+            "pending_file_paths": [],
             "updated_at": 0.0,
         }
 
@@ -1334,6 +1594,79 @@ class ConversationState:
 
     def get_excluded_skills(self):
         return self.get_injected_skills() | self.get_pointed_skills()
+
+    @staticmethod
+    def _normalize_state_path(path_str):
+        return str(path_str or "").strip().replace("\\", "/").lower()
+
+    def stage_file_paths(self, paths, max_pending=20, max_seen=200):
+        """Stage unseen file paths for next PreInvocation handoff without loading search index."""
+        seen = list(self.data.get("seen_file_paths", []))
+        seen_set = set(seen)
+        pending = list(self.data.get("pending_file_paths", []))
+        pending_norms = {self._normalize_state_path(p) for p in pending}
+        newly_staged = []
+        for raw_p in paths or []:
+            raw_str = str(raw_p or "").strip()
+            norm = self._normalize_state_path(raw_str)
+            if not norm or norm in seen_set:
+                continue
+            seen_set.add(norm)
+            seen.append(norm)
+            if norm not in pending_norms:
+                pending_norms.add(norm)
+                pending.append(raw_str)
+                newly_staged.append(raw_str)
+        if newly_staged:
+            self.data["seen_file_paths"] = seen[-max_seen:]
+            self.data["pending_file_paths"] = pending[-max_pending:]
+            self.save()
+        return newly_staged
+
+    def mark_seen_file_paths(self, paths, max_seen=200):
+        """Record file paths as seen and return only newly observed raw paths."""
+        seen = list(self.data.get("seen_file_paths", []))
+        seen_set = set(seen)
+        unseen = []
+        for raw_p in paths or []:
+            raw_str = str(raw_p or "").strip()
+            norm = self._normalize_state_path(raw_str)
+            if not norm or norm in seen_set:
+                continue
+            seen_set.add(norm)
+            seen.append(norm)
+            unseen.append(raw_str)
+        if unseen:
+            self.data["seen_file_paths"] = seen[-max_seen:]
+            self.save()
+        return unseen
+
+    def has_pending_file_paths(self):
+        return bool(self.data.get("pending_file_paths"))
+
+    def pop_pending_file_paths(self):
+        pending = list(self.data.get("pending_file_paths", []))
+        if pending:
+            self.data["pending_file_paths"] = []
+            self.save()
+        return pending
+
+    def clear_pending_file_paths(self):
+        if self.data.get("pending_file_paths"):
+            self.data["pending_file_paths"] = []
+            self.save()
+
+    def record_file_trigger(self, inline_keys, pointer_keys):
+        """Persist file-triggered skill injections/pointers without altering last_input_hash."""
+        injected = list(dict.fromkeys(list(self.data.get("injected_skills", [])) + list(inline_keys)))
+        injected_set = set(injected)
+        pointed = [
+            k for k in dict.fromkeys(list(self.data.get("pointed_skills", [])) + list(pointer_keys))
+            if k not in injected_set
+        ]
+        self.data["injected_skills"] = injected
+        self.data["pointed_skills"] = pointed
+        self.save()
 
     def record_turn(self, input_hash, initial_num_steps, inline_keys, pointer_keys):
         self.data["last_input_hash"] = input_hash

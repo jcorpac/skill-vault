@@ -640,6 +640,123 @@ class TestSkillRouter(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_route_file_paths_globs_high_signal_and_generic_zero_tokens(self):
+        """route_file_paths matches globs & high-signal domain files while keeping generic files at 0 tokens."""
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            base = Path(tmp.name).resolve()
+            arch = base / "skill_archive"
+            mgr = SkillVault(base_dir=str(base))
+            mgr.init()
+
+            manifest = []
+            for name, cat, desc, ver, _ in CORPUS_SPECS:
+                sdir = arch / "skills" / name
+                sdir.mkdir(parents=True, exist_ok=True)
+                extra_fm = ""
+                if name == "mujoco-mjcf-author":
+                    extra_fm = 'globs: ["**/*.mjcf"]\n'
+                elif name == "gcp_composer_troubleshooting":
+                    extra_fm = 'globs: ["dags/*.py"]\n'
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {name}\nversion: {ver}\n{extra_fm}description: {desc}\n---\n\n# {name}\n\n{desc}\n",
+                    encoding="utf-8",
+                )
+                manifest.append({
+                    "name": name,
+                    "category": cat,
+                    "original_path": f"skills/{name}",
+                    "archived_path": f"skill_archive/skills/{name}",
+                })
+            mgr.save_manifest(manifest)
+            idx = skill_router.build_search_index(
+                archive_dir=arch,
+                manifest=manifest,
+                base_dir=base,
+                resolve_path_fn=mgr.resolve_portable_path,
+            )
+            self.assertEqual(idx["schema_version"], 4)
+            mj_entry = next(s for s in idx["skills"] if s["name"] == "mujoco-mjcf-author")
+            self.assertEqual(mj_entry["globs"], ["**/*.mjcf"])
+
+            # 1. Explicit glob match on Windows and POSIX paths
+            res_mj = skill_router.route_file_paths(
+                index_data=idx,
+                file_paths=[r"C:\repo\assets\arm.mjcf"],
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual([i["name"] for i in res_mj["inline"]], ["mujoco-mjcf-author"])
+
+            res_dag = skill_router.route_file_paths(
+                index_data=idx,
+                file_paths=["/repo/dags/nightly.py"],
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual([i["name"] for i in res_dag["inline"]], ["gcp_composer_troubleshooting"])
+
+            # 2. High-signal domain file (firestore.rules) -> 1 inline + 1 pointer
+            res_fs = skill_router.route_file_paths(
+                index_data=idx,
+                file_paths=["firestore.rules"],
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual(len(res_fs["inline"]), 1)
+            self.assertIn(
+                res_fs["inline"][0]["name"],
+                {"firebase_security_rules_auditor", "firestore_rules_creation"},
+            )
+            self.assertTrue(
+                any(
+                    p["name"] in {"firebase_security_rules_auditor", "firestore_rules_creation"}
+                    for p in res_fs["pointers"]
+                )
+            )
+
+            # 3. Broad domain file (alloydb.json) -> ambiguous demotes to pointers only
+            res_adb = skill_router.route_file_paths(
+                index_data=idx,
+                file_paths=["alloydb.json"],
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertTrue(res_adb["ambiguous"])
+            self.assertEqual(res_adb["inline"], [])
+            self.assertGreaterEqual(len(res_adb["pointers"]), 2)
+
+            # 4. Generic files must inject 0 tokens
+            for gpath in (
+                "README.md",
+                "package.json",
+                "scripts/utils.py",
+                "src/main.ts",
+                "pyproject.toml",
+            ):
+                with self.subTest(generic_file=gpath):
+                    res_gen = skill_router.route_file_paths(
+                        index_data=idx,
+                        file_paths=[gpath],
+                        archive_dir=arch,
+                        base_dir=base,
+                    )
+                    self.assertEqual(res_gen["inline"], [])
+                    self.assertEqual(res_gen["pointers"], [])
+                    self.assertEqual(res_gen["estimated_tokens"], 0)
+
+            # 5. enable_file_triggers=False disables file routing cleanly
+            res_off = skill_router.route_file_paths(
+                index_data=idx,
+                file_paths=["firestore.rules"],
+                archive_dir=arch,
+                base_dir=base,
+                routing_config={"enable_file_triggers": False},
+            )
+            self.assertEqual(res_off["estimated_tokens"], 0)
+        finally:
+            tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
