@@ -806,6 +806,99 @@ class TestHooksAndMCP(unittest.TestCase):
             self.assertEqual(mcp_res.returncode, 0, mcp_res.stderr)
             self.assertIn("skill-vault", mcp_res.stdout)
 
+    def test_antigravity_pointer_promotes_to_inline_across_turns(self):
+        """PreInvocation promotes previously pointed skill to inline on narrowed follow-up turn."""
+        alloydb_peers = [
+            ("alloydb-omni-container", "AlloyDB", "Expert in AlloyDB Omni running in a container: start, stop, inspect container logs, and debug container memory leaks."),
+            ("alloydb-omni-monitor", "AlloyDB", "Troubleshoot AlloyDB Omni production locks and transactions."),
+            ("alloydb-omni-performance", "AlloyDB", "Analyze AlloyDB Omni query performance and execution plans."),
+            ("alloydb-omni-health", "AlloyDB", "Audit AlloyDB Omni storage bloat and broken indexes."),
+        ]
+        for name, cat, desc in alloydb_peers:
+            self._add_archived_skill(name, cat, desc)
+
+        # Add unrelated skills so doc_count >= 14 and df("alloydb") / doc_count <= 0.35
+        for idx in range(8):
+            self._add_archived_skill(
+                f"unrelated-stub-{idx}",
+                f"Category {idx % 3}",
+                f"Unrelated helper utility {idx} for miscellaneous workflows.",
+            )
+        self.mgr.reindex()
+
+        # Turn 1: broad query -> ambiguous, emits pointers only
+        out1 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-promote",
+            "invocationNum": 1,
+            "initialNumSteps": 1,
+            "lastUserInput": "Tell me about AlloyDB",
+            "workspacePaths": [str(self.base_dir)],
+        }))
+        self.assertIn("injectSteps", out1)
+        msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<available_vault_skills>", msg1)
+        self.assertNotIn("<skill name=", msg1)
+
+        # Turn 2: repeated vague query -> 0 tokens (no duplicate pointers)
+        out2 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-promote",
+            "invocationNum": 1,
+            "initialNumSteps": 3,
+            "lastUserInput": "Tell me more about AlloyDB",
+            "workspacePaths": [str(self.base_dir)],
+        }))
+        self.assertEqual(out2, {})
+
+        # Turn 3: narrowed query -> promotes alloydb-omni-container to inline without re-emitting pointed peers
+        out3 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-promote",
+            "invocationNum": 1,
+            "initialNumSteps": 5,
+            "lastUserInput": "Debug my alloydb-omni-container memory leak",
+            "workspacePaths": [str(self.base_dir)],
+        }))
+        self.assertIn("injectSteps", out3)
+        msg3 = out3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('<skill name="alloydb-omni-container"', msg3)
+        self.assertNotIn("alloydb-omni-monitor", msg3)
+        self.assertNotIn("alloydb-omni-performance", msg3)
+        self.assertNotIn("alloydb-omni-health", msg3)
+
+        # Turn 4: already inlined -> 0 tokens (no shadowed siblings leaked)
+        out4 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-promote",
+            "invocationNum": 1,
+            "initialNumSteps": 7,
+            "lastUserInput": "Inspect container logs in alloydb-omni-container",
+            "workspacePaths": [str(self.base_dir)],
+        }))
+        self.assertEqual(out4, {})
+
+        # Turn 5: distinct sibling intent promotes alloydb-omni-monitor to inline
+        out5 = self._run_hook(json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-promote",
+            "invocationNum": 1,
+            "initialNumSteps": 9,
+            "lastUserInput": "Now troubleshoot AlloyDB Omni locks and transactions",
+            "workspacePaths": [str(self.base_dir)],
+        }))
+        self.assertIn("injectSteps", out5)
+        msg5 = out5["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn('<skill name="alloydb-omni-monitor"', msg5)
+        self.assertNotIn("alloydb-omni-performance", msg5)
+        self.assertNotIn("alloydb-omni-health", msg5)
+
+        conv_state = skill_router.ConversationState(self.archive_dir, "conv-promote")
+        self.assertIn("alloydbomnicontainer", conv_state.get_injected_skills())
+        self.assertIn("alloydbomnimonitor", conv_state.get_injected_skills())
+        self.assertNotIn("alloydbomnicontainer", conv_state.get_pointed_skills())
+        self.assertNotIn("alloydbomnimonitor", conv_state.get_pointed_skills())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

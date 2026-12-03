@@ -351,7 +351,8 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
             ws_cats = []
 
     active_names = _fast_active_skill_names(base_dir, workspace_paths)
-    exclude_names = active_names | conv_state.get_excluded_skills()
+    exclude_names = active_names | conv_state.get_injected_skills()
+    exclude_pointer_names = conv_state.get_pointed_skills()
 
     result = skill_router.route_prompt(
         index_data=index_data,
@@ -360,6 +361,7 @@ def _handle_prompt_hook(base_dir, archive_dir, payload, harness, event_name, rou
         base_dir=base_dir,
         workspace_categories=ws_cats,
         exclude_names=exclude_names,
+        exclude_pointer_names=exclude_pointer_names,
         routing_config=routing_cfg,
     )
 

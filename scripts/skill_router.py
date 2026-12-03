@@ -964,6 +964,7 @@ def route_prompt(
     base_dir=None,
     workspace_categories=None,
     exclude_names=None,
+    exclude_pointer_names=None,
     routing_config=None,
 ):
     """Select confidence-tiered skills (inline / pointer / none) and format injection text."""
@@ -994,44 +995,87 @@ def route_prompt(
     margin_ratio = float(cfg.get("inline_margin_ratio", 1.15))
 
     always_excl = set(cfg.get("always_exclude", []) or [])
-    combined_excl = set(exclude_names or []) | always_excl
+    already_loaded_canon = {
+        canonicalize_skill_name(n) for n in (exclude_names or []) if n
+    }
+    exclude_pointer_canon = {
+        canonicalize_skill_name(n) for n in (exclude_pointer_names or []) if n
+    }
+    cand_limit = max(12, max_inline + max_pointers + 4)
 
-    candidates = search_index(
+    all_candidates = search_index(
         index_data=index_data,
         query=prompt,
         workspace_categories=workspace_categories,
-        exclude_names=combined_excl,
-        limit=max(12, max_inline + max_pointers + 4),
+        exclude_names=always_excl,
+        limit=None,
         routing_config=cfg,
     )
+    candidates = [
+        c for c in all_candidates if c["canonical_key"] not in already_loaded_canon
+    ][:cand_limit]
 
-    viable = [c for c in candidates if c["score"] >= min_pointer]
-    if not viable:
+    all_viable = [c for c in all_candidates if c["score"] >= min_pointer]
+    if not all_viable:
         empty_result["candidates"] = candidates
         return empty_result
 
     # Relative score floor: prune trailing weak noise far below the top match
-    top = viable[0]
-    rel_floor = max(min_pointer, top["score"] * 0.30)
-    viable = [c for c in viable if c["score"] >= rel_floor]
+    all_top = all_viable[0]
+    rel_floor = max(min_pointer, all_top["score"] * 0.30)
+    all_viable = [c for c in all_viable if c["score"] >= rel_floor]
 
     # Ambiguity check: if >=4 peers in the top skill's category tie closely without exact-name hit,
     # demote all to compact pointers instead of guessing 2 arbitrary skills.
     ambiguous = False
-    if not top.get("exact_name_hit"):
-        floor = top["score"] / max(margin_ratio, 1.01)
+    if not all_top.get("exact_name_hit"):
+        floor = all_top["score"] / max(margin_ratio, 1.01)
         close_peers = [
-            c for c in viable
-            if c["category"] == top["category"] and c["score"] >= floor
+            c for c in all_viable
+            if c["category"] == all_top["category"] and c["score"] >= floor
         ]
         if len(close_peers) >= 4:
             ambiguous = True
+
+    loaded_viable = [
+        c for c in all_viable if c["canonical_key"] in already_loaded_canon
+    ]
+
+    def _is_shadowed_by_loaded(cand):
+        if cand.get("exact_name_hit"):
+            return False
+        cand_terms = set(cand.get("matched_terms", []))
+        if not cand_terms:
+            return False
+        covering_terms = set()
+        for lc in loaded_viable:
+            if (
+                (lc["score"] >= min_inline or lc.get("exact_name_hit"))
+                and lc["score"] >= cand["score"] * 0.90
+            ):
+                covering_terms.update(lc.get("matched_terms", []))
+        return cand_terms.issubset(covering_terms)
+
+    viable = [
+        c for c in all_viable
+        if c["canonical_key"] not in already_loaded_canon
+        and (ambiguous or not _is_shadowed_by_loaded(c))
+    ]
+    if not viable:
+        empty_result["candidates"] = candidates
+        return empty_result
+
+    top = viable[0]
 
     inline_items = []
     pointer_items = []
 
     if mode == "pointer" or ambiguous:
-        pointer_items = viable[: max_pointers + (max_inline if mode == "pointer" else 0)]
+        ptr_limit = max_pointers + (max_inline if mode == "pointer" else 0)
+        pointer_items = [
+            c for c in viable[:ptr_limit]
+            if c["canonical_key"] not in exclude_pointer_canon
+        ]
     else:
         remaining_chars = max_inline_chars
         for cand in viable:
@@ -1068,7 +1112,10 @@ def route_prompt(
                         inline_items.append(item)
                         remaining_chars -= len(body_text)
                         continue
-            if len(pointer_items) < max_pointers:
+            if (
+                cand["canonical_key"] not in exclude_pointer_canon
+                and len(pointer_items) < max_pointers
+            ):
                 item = dict(cand)
                 _, skill_dir = _resolve_skill_md_for_candidate(cand, archive_dir, base_dir)
                 rt_dir = cand.get("runtime_dir")
@@ -1198,14 +1245,24 @@ class ConversationState:
         """Return True if this PreInvocation call repeats the same user input."""
         return self.data.get("last_input_hash") == input_hash
 
+    def get_injected_skills(self):
+        return set(self.data.get("injected_skills", []))
+
+    def get_pointed_skills(self):
+        return set(self.data.get("pointed_skills", []))
+
     def get_excluded_skills(self):
-        return set(self.data.get("injected_skills", [])) | set(self.data.get("pointed_skills", []))
+        return self.get_injected_skills() | self.get_pointed_skills()
 
     def record_turn(self, input_hash, initial_num_steps, inline_keys, pointer_keys):
         self.data["last_input_hash"] = input_hash
         self.data["last_initial_steps"] = initial_num_steps
         injected = list(dict.fromkeys(list(self.data.get("injected_skills", [])) + list(inline_keys)))
-        pointed = list(dict.fromkeys(list(self.data.get("pointed_skills", [])) + list(pointer_keys)))
+        injected_set = set(injected)
+        pointed = [
+            k for k in dict.fromkeys(list(self.data.get("pointed_skills", [])) + list(pointer_keys))
+            if k not in injected_set
+        ]
         self.data["injected_skills"] = injected
         self.data["pointed_skills"] = pointed
         self.save()

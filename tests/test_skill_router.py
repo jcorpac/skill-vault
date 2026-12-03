@@ -380,6 +380,93 @@ class TestSkillRouter(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_pointer_to_inline_promotion_and_pointer_dedup(self):
+        """Skills surfaced as pointers can promote to inline on a narrowed turn while avoiding duplicate pointers."""
+        res1 = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Tell me about AlloyDB",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+        )
+        self.assertTrue(res1["ambiguous"])
+        self.assertEqual(res1["inline"], [])
+        self.assertGreaterEqual(len(res1["pointers"]), 2)
+        pointed_keys = [p["canonical_key"] for p in res1["pointers"]]
+        self.assertIn("alloydbomnimonitor", pointed_keys)
+
+        # Repeated broad query must not re-emit already pointed skills
+        res2a = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Tell me more about AlloyDB",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+            exclude_pointer_names=pointed_keys,
+        )
+        self.assertEqual(res2a["inline"], [])
+        self.assertEqual(res2a["pointers"], [])
+        self.assertEqual(res2a["estimated_tokens"], 0)
+
+        # Narrowed query targeting a pointed skill promotes it to inline without re-emitting pointed peers
+        res2b = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Troubleshoot alloydb-omni-monitor production locks",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+            exclude_pointer_names=pointed_keys,
+        )
+        inline_names = [i["name"] for i in res2b["inline"]]
+        self.assertIn("alloydb-omni-monitor", inline_names)
+        pointer_keys_2b = {p["canonical_key"] for p in res2b["pointers"]}
+        self.assertTrue(pointer_keys_2b.isdisjoint(set(pointed_keys)))
+
+        # Already promoted skill must not re-inject or leak shadowed siblings on Turn 3
+        res3 = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Check production locks in alloydb-omni-monitor",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+            exclude_names=["alloydb-omni-monitor"],
+            exclude_pointer_names=[k for k in pointed_keys if k != "alloydbomnimonitor"],
+        )
+        self.assertEqual(res3["inline"], [])
+        self.assertEqual(res3["pointers"], [])
+        self.assertEqual(res3["estimated_tokens"], 0)
+
+        # Turn 4: distinct sibling intent promotes alloydb-omni-performance cleanly
+        res4 = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Analyze AlloyDB Omni query performance and execution plans",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+            exclude_names=["alloydb-omni-monitor"],
+            exclude_pointer_names=[k for k in pointed_keys if k != "alloydbomnimonitor"],
+        )
+        inline_names_4 = [i["name"] for i in res4["inline"]]
+        self.assertEqual(inline_names_4, ["alloydb-omni-performance"])
+
+    def test_conversation_state_promotes_pointed_to_injected(self):
+        """ConversationState moves promoted skills from pointed_skills into injected_skills."""
+        state = skill_router.ConversationState(self.archive_dir, "conv-state-promo")
+        state.record_turn(
+            input_hash="hash1",
+            initial_num_steps=1,
+            inline_keys=[],
+            pointer_keys=["skill_a", "skill_b"],
+        )
+        self.assertEqual(state.get_injected_skills(), set())
+        self.assertEqual(state.get_pointed_skills(), {"skill_a", "skill_b"})
+        self.assertEqual(state.get_excluded_skills(), {"skill_a", "skill_b"})
+
+        state.record_turn(
+            input_hash="hash2",
+            initial_num_steps=3,
+            inline_keys=["skill_a"],
+            pointer_keys=[],
+        )
+        self.assertEqual(state.get_injected_skills(), {"skill_a"})
+        self.assertEqual(state.get_pointed_skills(), {"skill_b"})
+        self.assertEqual(state.get_excluded_skills(), {"skill_a", "skill_b"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
