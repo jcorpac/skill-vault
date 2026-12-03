@@ -467,6 +467,104 @@ class TestSkillRouter(unittest.TestCase):
         self.assertEqual(state.get_pointed_skills(), {"skill_b"})
         self.assertEqual(state.get_excluded_skills(), {"skill_a", "skill_b"})
 
+    def test_multidomain_exact_name_does_not_suppress_second_domain(self):
+        """Exact-name bonus on Domain 1 must not prune or demote a clear Domain 2 match."""
+        res1 = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Run alloydb-omni-container and inspect bigtable",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+        )
+        inline_names_1 = [i["name"] for i in res1["inline"]]
+        self.assertEqual(set(inline_names_1), {"alloydb-omni-container", "bigtable-basics"})
+        top_cand = res1["inline"][0]
+        self.assertTrue(top_cand["exact_name_hit"])
+        self.assertLess(top_cand["base_score"], top_cand["score"])
+        bt_cand = next(i for i in res1["inline"] if i["name"] == "bigtable-basics")
+        self.assertIn("bigtable", bt_cand["specific_matched_terms"])
+
+        res2 = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Run alloydb-omni-container and optimize slow postgres query",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+        )
+        inline_names_2 = [i["name"] for i in res2["inline"]]
+        self.assertEqual(set(inline_names_2), {"alloydb-omni-container", "cloud-sql-postgres-monitor"})
+
+    def test_multidomain_concept_coverage_diversifies_inline_slots(self):
+        """Greedy concept-coverage picks a distinct second domain over an overlapping sibling."""
+        res = skill_router.route_prompt(
+            index_data=self.index,
+            prompt="Audit firestore.rules security rules and check bigtable",
+            archive_dir=self.archive_dir,
+            base_dir=self.base_dir,
+        )
+        raw_top3 = [c["name"] for c in res["candidates"][:3]]
+        self.assertEqual(
+            set(raw_top3[:2]),
+            {"firebase_security_rules_auditor", "firestore_rules_creation"},
+        )
+        self.assertEqual(raw_top3[2], "bigtable-basics")
+
+        inline_names = [i["name"] for i in res["inline"]]
+        self.assertEqual(len(inline_names), 2)
+        self.assertEqual(inline_names[0], raw_top3[0])
+        self.assertEqual(inline_names[1], "bigtable-basics")
+        pointer_names = [p["name"] for p in res["pointers"]]
+        self.assertIn(raw_top3[1], pointer_names)
+
+    def test_multiskill_inline_fair_char_budget(self):
+        """Two oversized skills in distinct domains share max_inline_chars fairly without starvation."""
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            base = Path(tmp.name).resolve()
+            arch = base / "skill_archive"
+            mgr = SkillVault(base_dir=str(base))
+            mgr.init()
+
+            long_body = "\n".join(f"Step {i}: Detailed multi-skill instruction line." for i in range(600))
+            specs = [
+                ("oversized-postgres-guide", "Cloud SQL", "Optimize slow PostgreSQL queries and pg_stat_statements."),
+                ("oversized-mujoco-guide", "Robotics & MuJoCo", "Author MuJoCo MJCF XML joints and actuators."),
+            ]
+            manifest = []
+            for name, cat, desc in specs:
+                sdir = arch / "skills" / name
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n{desc}\n{long_body}\n",
+                    encoding="utf-8",
+                )
+                manifest.append({
+                    "name": name,
+                    "category": cat,
+                    "original_path": f"skills/{name}",
+                    "archived_path": f"skill_archive/skills/{name}",
+                })
+            mgr.save_manifest(manifest)
+            idx = skill_router.build_search_index(
+                archive_dir=arch,
+                manifest=manifest,
+                base_dir=base,
+                resolve_path_fn=mgr.resolve_portable_path,
+            )
+
+            res = skill_router.route_prompt(
+                index_data=idx,
+                prompt="Use oversized-postgres-guide and oversized-mujoco-guide",
+                archive_dir=arch,
+                base_dir=base,
+            )
+            self.assertEqual(len(res["inline"]), 2)
+            for item in res["inline"]:
+                self.assertTrue(item["truncated"])
+                self.assertGreaterEqual(len(item["content"]), 4500)
+            total_content_chars = sum(len(item["content"]) for item in res["inline"])
+            self.assertLessEqual(total_content_chars, 12000)
+        finally:
+            tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

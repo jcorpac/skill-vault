@@ -679,7 +679,9 @@ def search_index(
                 "canonical_key": ckey,
                 "category": entry_cat,
                 "score": 10.0,
+                "base_score": 10.0,
                 "matched_terms": [],
+                "specific_matched_terms": [],
                 "description": entry.get("description", ""),
                 "archived_path": entry.get("archived_path", ""),
                 "resolved_path": entry.get("resolved_path", ""),
@@ -695,6 +697,7 @@ def search_index(
         cat_tokens = set(tokenize(entry_cat, include_stems=False))
         bm25_score = 0.0
         matched_terms = []
+        specific_matched_terms = []
         matched_in_name = False
         matched_in_tags = False
         matched_in_desc_or_head = False
@@ -772,6 +775,8 @@ def search_index(
                 if is_non_generic and form_desc_or_head:
                     matched_non_generic_desc += 1
                 if form_high:
+                    if is_non_generic:
+                        specific_matched_terms.append(ctok)
                     if not (form_name or form_tag):
                         matched_in_desc_or_head = True
                     high_signal_hits += 1
@@ -793,8 +798,9 @@ def search_index(
                     exact_name_hit = True
                     break
 
-        if exact_name_hit:
-            bm25_score += 10.0
+        exact_bonus = 10.0 if exact_name_hit else 0.0
+        if exact_bonus:
+            bm25_score += exact_bonus
 
         # Multi-term coverage bonus when >=2 distinct prompt concepts hit high-signal fields
         if high_signal_hits >= 2:
@@ -831,8 +837,10 @@ def search_index(
             bm25_score *= 0.30
 
         # Soft workspace tie-breaker ONLY when prompt already has real signal
-        if bm25_score > 0.5 and entry_cat in ws_cats:
-            bm25_score *= ws_boost
+        ws_mult = ws_boost if (bm25_score > 0.5 and entry_cat in ws_cats) else 1.0
+        if ws_mult != 1.0:
+            bm25_score *= ws_mult
+        base_score = max(0.0, bm25_score - exact_bonus * ws_mult)
 
         if bm25_score > 0.0:
             results.append({
@@ -840,7 +848,9 @@ def search_index(
                 "canonical_key": ckey,
                 "category": entry_cat,
                 "score": round(bm25_score, 3),
+                "base_score": round(base_score, 3),
                 "matched_terms": list(dict.fromkeys(matched_terms)),
+                "specific_matched_terms": list(dict.fromkeys(specific_matched_terms)),
                 "description": entry.get("description", ""),
                 "archived_path": entry.get("archived_path", ""),
                 "resolved_path": entry.get("resolved_path", ""),
@@ -1020,10 +1030,16 @@ def route_prompt(
         empty_result["candidates"] = candidates
         return empty_result
 
-    # Relative score floor: prune trailing weak noise far below the top match
+    # Relative score floor: prune trailing weak noise far below the top match,
+    # while preserving viable candidates that cover distinct novel prompt concepts
     all_top = all_viable[0]
     rel_floor = max(min_pointer, all_top["score"] * 0.30)
-    all_viable = [c for c in all_viable if c["score"] >= rel_floor]
+    all_top_specific = set(all_top.get("specific_matched_terms", []))
+    all_viable = [
+        c for c in all_viable
+        if c["score"] >= rel_floor
+        or bool(set(c.get("specific_matched_terms", [])) - all_top_specific)
+    ]
 
     # Ambiguity check: if >=4 peers in the top skill's category tie closely without exact-name hit,
     # demote all to compact pointers instead of guessing 2 arbitrary skills.
@@ -1077,41 +1093,92 @@ def route_prompt(
             if c["canonical_key"] not in exclude_pointer_canon
         ]
     else:
+        def _cand_specific(c):
+            return set(c.get("specific_matched_terms", []))
+
+        selected_inline = []
+        selected_keys = set()
+        covered_specific = set()
+
+        # Slot 1: highest-scoring viable candidate if it passes inline floor
+        if max_inline > 0 and viable and (viable[0]["score"] >= min_inline or mode == "inline"):
+            selected_inline.append(viable[0])
+            selected_keys.add(viable[0]["canonical_key"])
+            covered_specific.update(_cand_specific(viable[0]))
+
+        # Slots 2..max_inline: greedy marginal-coverage selection across domains
+        while len(selected_inline) < max_inline:
+            best_cand = None
+            best_rank = None
+            for cand in viable:
+                ckey = cand["canonical_key"]
+                if ckey in selected_keys:
+                    continue
+                novel_spec = _cand_specific(cand) - covered_specific
+                has_novel = bool(novel_spec)
+                passes_inline = cand["score"] >= min_inline or mode == "inline"
+                if not has_novel and cand["score"] < top["score"] * 0.45:
+                    passes_inline = False
+                if not passes_inline:
+                    continue
+
+                same_cat_as_selected = any(
+                    cand["category"] == s["category"] for s in selected_inline
+                )
+                novel_tier = 1 if has_novel else 0
+                new_cat_bonus = 1.10 if (has_novel and not same_cat_as_selected) else 1.0
+                coverage_mult = min(1.6, 1.0 + 0.25 * len(novel_spec)) if has_novel else 1.0
+                marginal = cand["score"] * coverage_mult * new_cat_bonus
+                rank_key = (-novel_tier, -marginal, -cand["score"], cand["name"].lower())
+                if best_rank is None or rank_key < best_rank:
+                    best_rank = rank_key
+                    best_cand = cand
+            if best_cand is None:
+                break
+            selected_inline.append(best_cand)
+            selected_keys.add(best_cand["canonical_key"])
+            covered_specific.update(_cand_specific(best_cand))
+
+        readable = []
+        for cand in selected_inline:
+            md_path, skill_dir = _resolve_skill_md_for_candidate(cand, archive_dir, base_dir)
+            if md_path and md_path.exists():
+                try:
+                    raw_text = md_path.read_text(encoding="utf-8", errors="replace").strip()
+                except Exception:
+                    raw_text = ""
+                if raw_text:
+                    readable.append((cand, md_path, skill_dir, raw_text))
+
         remaining_chars = max_inline_chars
-        for cand in viable:
-            passes_inline_floor = cand["score"] >= min_inline or mode == "inline"
-            if len(inline_items) > 0 and cand["score"] < top["score"] * 0.45:
-                passes_inline_floor = False
-            should_try_inline = (
-                len(inline_items) < max_inline
-                and passes_inline_floor
-                and remaining_chars >= 600
+        fair_share = max(600, max_inline_chars // len(readable)) if readable else max_single_chars
+        for idx, (cand, md_path, skill_dir, raw_text) in enumerate(readable):
+            if remaining_chars < 600:
+                break
+            reserved_for_rest = sum(
+                min(len(r_text), fair_share) for _, _, _, r_text in readable[idx + 1 :]
             )
-            if should_try_inline:
-                md_path, skill_dir = _resolve_skill_md_for_candidate(cand, archive_dir, base_dir)
-                if md_path and md_path.exists():
-                    try:
-                        raw_text = md_path.read_text(encoding="utf-8", errors="replace").strip()
-                    except Exception:
-                        raw_text = ""
-                    if raw_text:
-                        budget = min(max_single_chars, remaining_chars)
-                        body_text, truncated = _truncate_skill_body(raw_text, budget, cand["name"])
-                        rt_dir = cand.get("runtime_dir")
-                        effective_dir = (
-                            Path(rt_dir).resolve()
-                            if rt_dir and Path(rt_dir).exists()
-                            else skill_dir
-                        )
-                        item = dict(cand)
-                        item["skill_dir"] = str(effective_dir)
-                        item["archive_dir"] = str(skill_dir)
-                        item["skill_md_path"] = str(md_path)
-                        item["content"] = body_text
-                        item["truncated"] = truncated
-                        inline_items.append(item)
-                        remaining_chars -= len(body_text)
-                        continue
+            budget = min(max_single_chars, max(600, remaining_chars - reserved_for_rest))
+            body_text, truncated = _truncate_skill_body(raw_text, budget, cand["name"])
+            rt_dir = cand.get("runtime_dir")
+            effective_dir = (
+                Path(rt_dir).resolve()
+                if rt_dir and Path(rt_dir).exists()
+                else skill_dir
+            )
+            item = dict(cand)
+            item["skill_dir"] = str(effective_dir)
+            item["archive_dir"] = str(skill_dir)
+            item["skill_md_path"] = str(md_path)
+            item["content"] = body_text
+            item["truncated"] = truncated
+            inline_items.append(item)
+            remaining_chars -= len(body_text)
+
+        inlined_keys = {i["canonical_key"] for i in inline_items}
+        for cand in viable:
+            if cand["canonical_key"] in inlined_keys:
+                continue
             if (
                 cand["canonical_key"] not in exclude_pointer_canon
                 and len(pointer_items) < max_pointers
